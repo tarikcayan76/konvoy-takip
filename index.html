@@ -1,0 +1,279 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<meta name="robots" content="noindex, nofollow" />
+<title>Konvoy — canlı takip</title>
+
+<!--
+  KONVOY — dışarıdan canlı takip sayfası.
+
+  Sürücünün paylaştığı linkle açılır: .../takip.html#<jeton>
+  Jeton adres çubuğunun # kısmında durur; # sonrası TARAYICIDAN SUNUCUYA
+  GÖNDERİLMEZ, yani jeton sunucu kayıtlarına (ve Storage erişim loglarına)
+  düşmez. Sorgu parametresi (?t=) kullanılsaydı düşerdi.
+
+  Sayfa yalnızca `live_track` RPC'sini çağırır; tablolara doğrudan erişimi
+  yoktur (bkz. supabase/003_live_share.sql). Buradaki anahtar publishable
+  anahtardır — RLS'e tabidir, gizli değildir.
+
+  Kurulum: scripts/build-tracker.mjs bu dosyadaki yer tutucuları .env'den
+  doldurup İKİ çıktı üretir: dist/takip.html ve supabase/functions/takip/index.ts.
+  Yayına giden ikincisi (Edge Function).
+
+  DİKKAT — bu sayfa Supabase Storage'dan SERVİS EDİLEMEZ. Herkese açık
+  nesneler text/plain + nosniff + "CSP: default-src none; sandbox" ile
+  geliyor; tarayıcı HTML'i çalıştırmıyor, kaynak kodunu yazı olarak basıyor.
+  Gerekçenin tamamı scripts/build-tracker.mjs başında.
+-->
+
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+      integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin="" />
+<style>
+  :root {
+    --bg: #0E1116;
+    --panel: #191D24;
+    --border: #262C35;
+    --text: #F5F7FA;
+    --dim: #98A2B3;
+    --accent: #FF6A2B;
+    --warn: #FDB022;
+    --danger: #FF5A4E;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font: 15px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    display: flex;
+    flex-direction: column;
+  }
+  #harita { flex: 1; min-height: 0; background: var(--panel); }
+  .leaflet-container { background: var(--panel); }
+
+  #panel {
+    border-top: 1px solid var(--border);
+    background: var(--panel);
+    padding: 14px 16px calc(14px + env(safe-area-inset-bottom));
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  #baslik { display: flex; align-items: center; gap: 10px; }
+  #nokta {
+    width: 10px; height: 10px; border-radius: 50%;
+    background: var(--dim); flex: none;
+  }
+  #nokta.canli { background: var(--accent); animation: nabiz 2s ease-in-out infinite; }
+  #nokta.eski  { background: var(--warn); }
+  #nokta.bitti { background: var(--danger); animation: none; }
+  @keyframes nabiz { 0%,100% { opacity: 1 } 50% { opacity: .35 } }
+
+  #surucu { font-weight: 700; font-size: 17px; }
+  #durum { color: var(--dim); font-size: 13px; }
+  #olcumler { display: flex; gap: 20px; }
+  .olcum b { display: block; font-size: 20px; font-weight: 700; }
+  .olcum span { color: var(--dim); font-size: 11px; letter-spacing: .4px; text-transform: uppercase; }
+  #uyari {
+    display: none;
+    background: #2A1D14; border: 1px solid var(--warn); color: var(--warn);
+    border-radius: 10px; padding: 10px 12px; font-size: 13px;
+  }
+  #uyari.gorunur { display: block; }
+</style>
+</head>
+<body>
+
+<div id="harita"></div>
+
+<div id="panel">
+  <div id="uyari"></div>
+  <div id="baslik">
+    <div id="nokta"></div>
+    <div>
+      <div id="surucu">Bağlanıyor…</div>
+      <div id="durum">Konum bekleniyor</div>
+    </div>
+  </div>
+  <div id="olcumler">
+    <div class="olcum"><b id="hiz">—</b><span>Hız</span></div>
+    <div class="olcum"><b id="guncelleme">—</b><span>Son sinyal</span></div>
+    <div class="olcum"><b id="bitis">—</b><span>Link süresi</span></div>
+  </div>
+</div>
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
+        integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
+<script>
+(function () {
+  'use strict';
+
+  var SUPABASE_URL = 'https://kecvqodrusjvekrxbyhy.supabase.co';
+  var SUPABASE_KEY = 'sb_publishable_33qHGpRpc_Keg-XytDiu5w_UDFVpoWU';
+
+  /** Yoklama aralığı. Sürücü zaten en fazla 10 sn'de bir konum yazıyor. */
+  var POLL_MS = 10000;
+  /** Bu kadar süredir sinyal yoksa "bağlantı koptu" sayılır. */
+  var STALE_MS = 120000;
+  /** İzde tutulacak en fazla nokta. */
+  var TRAIL_MAX = 500;
+
+  var token = (location.hash || '').replace(/^#/, '').trim();
+
+  var el = {
+    nokta: document.getElementById('nokta'),
+    surucu: document.getElementById('surucu'),
+    durum: document.getElementById('durum'),
+    hiz: document.getElementById('hiz'),
+    guncelleme: document.getElementById('guncelleme'),
+    bitis: document.getElementById('bitis'),
+    uyari: document.getElementById('uyari')
+  };
+
+  function uyar(metin) {
+    el.uyari.textContent = metin;
+    el.uyari.className = metin ? 'gorunur' : '';
+  }
+
+  function sure(ms) {
+    var s = Math.max(0, Math.round(ms / 1000));
+    if (s < 60) return s + ' sn';
+    var d = Math.round(s / 60);
+    if (d < 60) return d + ' dk';
+    var sa = Math.floor(d / 60);
+    return sa + ' sa ' + (d % 60) + ' dk';
+  }
+
+  // --- harita ---------------------------------------------------------
+  var harita = L.map('harita', { zoomControl: true, attributionControl: true })
+    .setView([39.0, 35.0], 5);
+
+  L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+    maxZoom: 19,
+    attribution: '&copy; OpenStreetMap'
+  }).addTo(harita);
+
+  var isaret = null;
+  var iz = L.polyline([], { color: '#FF6A2B', weight: 5, opacity: 0.9 }).addTo(harita);
+  var noktalar = [];
+  /** Kullanıcı haritayı elle oynattıysa kamerayı zorla ortalama. */
+  var takip = true;
+  harita.on('dragstart zoomstart', function () { takip = false; });
+
+  function konumuCiz(lat, lng) {
+    var son = noktalar[noktalar.length - 1];
+    if (!son || son[0] !== lat || son[1] !== lng) {
+      noktalar.push([lat, lng]);
+      if (noktalar.length > TRAIL_MAX) noktalar.shift();
+      iz.setLatLngs(noktalar);
+    }
+
+    if (!isaret) {
+      isaret = L.circleMarker([lat, lng], {
+        radius: 9, color: '#0E1116', weight: 3,
+        fillColor: '#FF6A2B', fillOpacity: 1
+      }).addTo(harita);
+      harita.setView([lat, lng], 15);
+    } else {
+      isaret.setLatLng([lat, lng]);
+      if (takip) harita.panTo([lat, lng], { animate: true, duration: 0.6 });
+    }
+  }
+
+  // --- veri -----------------------------------------------------------
+  function sor() {
+    return fetch(SUPABASE_URL + '/rest/v1/rpc/live_track', {
+      method: 'POST',
+      headers: {
+        'apikey': SUPABASE_KEY,
+        'Authorization': 'Bearer ' + SUPABASE_KEY,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({ in_token: token })
+    }).then(function (r) {
+      if (!r.ok) throw new Error('Sunucu ' + r.status);
+      return r.json();
+    });
+  }
+
+  function isle(satirlar) {
+    // Geçersiz / süresi dolmuş / iptal edilmiş jeton: boş küme.
+    if (!satirlar || !satirlar.length) {
+      el.nokta.className = 'bitti';
+      el.surucu.textContent = 'Bağlantı geçersiz';
+      el.durum.textContent = 'Link iptal edilmiş ya da süresi dolmuş olabilir.';
+      uyar('Sürücüden yeni bir takip bağlantısı iste.');
+      return false;
+    }
+
+    var v = satirlar[0];
+    uyar('');
+    el.surucu.textContent = v.rider || 'Sürücü';
+
+    if (v.expires_at) {
+      var kalan = new Date(v.expires_at).getTime() - Date.now();
+      el.bitis.textContent = kalan > 0 ? sure(kalan) : 'bitti';
+    }
+
+    if (v.lat == null || v.lng == null) {
+      el.nokta.className = '';
+      el.durum.textContent = 'Sürücü henüz konum göndermedi.';
+      return true;
+    }
+
+    konumuCiz(v.lat, v.lng);
+    el.hiz.textContent = Math.round(v.speed_kmh || 0) + ' km/s';
+
+    var yas = Date.now() - new Date(v.updated_at).getTime();
+    el.guncelleme.textContent = sure(yas) + ' önce';
+
+    if (yas > STALE_MS) {
+      el.nokta.className = 'eski';
+      el.durum.textContent = 'Sinyal kesildi — telefon kapsama dışında olabilir.';
+    } else {
+      el.nokta.className = 'canli';
+      el.durum.textContent = 'Canlı takip ediliyor';
+    }
+    return true;
+  }
+
+  var zamanlayici = null;
+
+  function dongu() {
+    sor()
+      .then(function (satirlar) {
+        var devam = isle(satirlar);
+        // Jeton geçersizse yoklamayı bırak: boşuna istek atmanın anlamı yok.
+        if (devam) zamanlayici = setTimeout(dongu, POLL_MS);
+      })
+      .catch(function (e) {
+        el.nokta.className = 'eski';
+        el.durum.textContent = 'Bağlantı hatası — yeniden denenecek.';
+        console.warn(e);
+        zamanlayici = setTimeout(dongu, POLL_MS);
+      });
+  }
+
+  if (!token) {
+    el.nokta.className = 'bitti';
+    el.surucu.textContent = 'Bağlantı eksik';
+    el.durum.textContent = 'Bu adreste takip jetonu yok.';
+    uyar('Linki sürücünün gönderdiği hâliyle, sonundaki # bölümüyle birlikte aç.');
+  } else {
+    dongu();
+    // Sekme arkaplandayken yoklamayı durdur — mobil veriyi boşuna yeme.
+    document.addEventListener('visibilitychange', function () {
+      if (document.hidden) {
+        clearTimeout(zamanlayici);
+      } else {
+        clearTimeout(zamanlayici);
+        dongu();
+      }
+    });
+  }
+})();
+</script>
+</body>
+</html>
