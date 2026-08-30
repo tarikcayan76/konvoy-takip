@@ -37,7 +37,7 @@
     --border: #262C35;
     --text: #F5F7FA;
     --dim: #98A2B3;
-    --accent: #FF6A2B;
+    --accent: #EC7E27;
     --warn: #FDB022;
     --danger: #FF5A4E;
   }
@@ -156,7 +156,7 @@
   }).addTo(harita);
 
   var isaret = null;
-  var iz = L.polyline([], { color: '#FF6A2B', weight: 5, opacity: 0.9 }).addTo(harita);
+  var iz = L.polyline([], { color: '#EC7E27', weight: 5, opacity: 0.9 }).addTo(harita);
   var noktalar = [];
   /** Kullanıcı haritayı elle oynattıysa kamerayı zorla ortalama. */
   var takip = true;
@@ -173,7 +173,7 @@
     if (!isaret) {
       isaret = L.circleMarker([lat, lng], {
         radius: 9, color: '#0E1116', weight: 3,
-        fillColor: '#FF6A2B', fillOpacity: 1
+        fillColor: '#EC7E27', fillOpacity: 1
       }).addTo(harita);
       harita.setView([lat, lng], 15);
     } else {
